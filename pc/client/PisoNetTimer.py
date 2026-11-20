@@ -1,7 +1,7 @@
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 
 # ================= IMPORTS =================
-import socket, sys, threading, re, tkinter as tk, time, os, json, requests, subprocess
+import socket, sys, threading, re, tkinter as tk, time, os, json, requests, subprocess, csv, io
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image, ImageTk
 import keyboard
@@ -132,6 +132,131 @@ def load_online_recovery():
             f"Online recovery failed; starting at 0: {type(e).__name__}: {e}",
             "WARN"
         )
+
+# ================= DYNAMIC BAN SOFTWARE =================
+BAN_SOFTWARE_REFRESH_SECONDS = 30
+BAN_SOFTWARE_SCAN_SECONDS = 3
+_banned_software = set()
+_banned_software_lock = threading.RLock()
+
+
+def fetch_ban_software():
+    """Read the global executable denylist from the Ban Software Google Sheet tab."""
+    try:
+        response = requests.get(
+            GOOGLE_SCRIPT_URL,
+            params={"action": "banSoftware"},
+            timeout=(5, 10)
+        )
+        response.raise_for_status()
+        result = response.json()
+
+        if result.get("status") != "OK":
+            raise ValueError(result.get("message", "Ban Software lookup failed"))
+
+        entries = result.get("software", [])
+        if not isinstance(entries, list):
+            raise ValueError("Invalid Ban Software response: software must be a list")
+
+        cleaned = set()
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+            name = os.path.basename(entry.strip()).lower()
+            if name and name.endswith(".exe") and name not in {".exe", "..exe"}:
+                cleaned.add(name)
+
+        with _banned_software_lock:
+            previous = set(_banned_software)
+            _banned_software.clear()
+            _banned_software.update(cleaned)
+
+        if cleaned != previous:
+            write_log(
+                "Ban Software list updated: " +
+                (", ".join(sorted(cleaned)) if cleaned else "(empty)")
+            )
+        else:
+            write_log(f"Ban Software list checked; {len(cleaned)} entries")
+
+        return True
+
+    except Exception as e:
+        # Keep the last successfully downloaded list if a refresh fails.
+        write_log(
+            f"Ban Software refresh failed; retaining previous list: {type(e).__name__}: {e}",
+            "WARN"
+        )
+        return False
+
+
+def scan_and_stop_banned_software():
+    with _banned_software_lock:
+        banned = set(_banned_software)
+
+    if not banned:
+        return
+
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        if result.returncode != 0:
+            write_log(f"Ban Software tasklist failed: {result.stderr.strip()}", "WARN")
+            return
+
+        running = set()
+        for row in csv.reader(io.StringIO(result.stdout)):
+            if row:
+                image_name = os.path.basename(row[0].strip()).lower()
+                if image_name in banned:
+                    running.add(image_name)
+
+        for image_name in sorted(running):
+            stopped = subprocess.run(
+                ["taskkill", "/F", "/IM", image_name],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+            if stopped.returncode == 0:
+                write_log(f"Blocked banned software process: {image_name}", "WARN")
+            else:
+                write_log(
+                    f"Unable to stop banned software {image_name}: "
+                    f"{stopped.stderr.strip() or stopped.stdout.strip()}",
+                    "WARN"
+                )
+
+    except Exception as e:
+        write_log(
+            f"Ban Software scan error: {type(e).__name__}: {e}",
+            "ERROR"
+        )
+
+
+def ban_software_monitor():
+    """Refresh the online list periodically and terminate matching processes."""
+    last_refresh = 0.0
+
+    while True:
+        now = time.monotonic()
+        if now - last_refresh >= BAN_SOFTWARE_REFRESH_SECONDS:
+            fetch_ban_software()
+            last_refresh = time.monotonic()
+
+        scan_and_stop_banned_software()
+        time.sleep(BAN_SOFTWARE_SCAN_SECONDS)
+
 
 # ================= SINGLE INSTANCE =================
 _instance_lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1415,6 +1540,7 @@ load_online_recovery()
 threading.Thread(target=server, daemon=True).start()
 threading.Thread(target=broadcast_server, daemon=True).start()
 threading.Thread(target=countdown, daemon=True).start()
+threading.Thread(target=ban_software_monitor, daemon=True).start()
 threading.Thread(target=coin_window_loop, daemon=True).start()
 write_log(f"PisoNetTimer started; version={VERSION}; TCP={HOST}:{PORT}; UDP={HOST}:{DISCOVERY_PORT}")
 
