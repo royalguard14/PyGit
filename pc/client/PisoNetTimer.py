@@ -1,4 +1,4 @@
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 
 # ================= IMPORTS =================
 import socket, sys, threading, re, tkinter as tk, time, os, json, requests, subprocess, csv, io
@@ -33,8 +33,9 @@ NODEMCU_PORT = 5001
 NODEMCU_DISCOVERY_TIMEOUT = 0.50
 NODEMCU_DISCOVERY_WORKERS = 16
 COIN_REQUEST_TIMEOUT = 3.0
-IP_BASE = 100
-MAX_PC = 10
+IP_NETWORK_PREFIX = "192.168.1."
+IP_FIRST_HOST = 101
+IP_LAST_HOST = 110
 
 GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwfcdRSOKc52vxjNVnYuNSZVZOUWkrYTEtMnZbrXp5nEqdDT-wd4f37GUxl5ojXA1I9/exec"
 TIMEZONE = pytz.timezone("Asia/Manila")
@@ -346,9 +347,23 @@ def get_local_ip():
 
 
 def get_pc_name():
+    """Map this client's fixed LAN IPv4 address to its PC name."""
     ip = get_local_ip()
-    last = int(ip.split(".")[-1])
-    return f"PC{last - IP_BASE}" if 1 <= (last - IP_BASE) <= MAX_PC else "PC1"
+
+    if not ip.startswith(IP_NETWORK_PREFIX):
+        raise RuntimeError(
+            f"Client IP {ip!r} is outside the expected network "
+            f"{IP_NETWORK_PREFIX}101-{IP_NETWORK_PREFIX}110"
+        )
+
+    last_octet = int(ip.rsplit(".", 1)[1])
+    if not IP_FIRST_HOST <= last_octet <= IP_LAST_HOST:
+        raise RuntimeError(
+            f"Client IP {ip!r} is outside the assigned PC range "
+            f"{IP_NETWORK_PREFIX}{IP_FIRST_HOST}-{IP_NETWORK_PREFIX}{IP_LAST_HOST}"
+        )
+
+    return f"PC{last_octet - 100}"
 
 PC_NAME = get_pc_name()
 
@@ -359,7 +374,6 @@ if os.path.exists(DETAIL_JSON):
 else:
     data = {}
 
-PC_NAME = data.get("PcName", PC_NAME)
 PISONET_NAME = data.get("pisonetName", "PisoNet")
 SHOP_TIME_OPEN = data.get("time_open", "00:00")
 SHOP_TIME_CLOSE = data.get("time_close", "24:00")
