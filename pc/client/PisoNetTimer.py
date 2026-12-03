@@ -84,7 +84,7 @@ def load_online_recovery():
         return
 
     pc_name = str(PC_NAME).strip().upper()
-    if not re.fullmatch(r"PC[1-5]", pc_name):
+    if not re.fullmatch(r"PC(?:[1-9]|10)", pc_name):
         write_log(f"Invalid PcName for online recovery: {PC_NAME!r}", "ERROR")
         return
 
