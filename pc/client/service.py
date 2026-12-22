@@ -48,7 +48,14 @@ class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
             while win32event.WaitForSingleObject(self.hWaitStop, POLL_MILLISECONDS) != win32event.WAIT_OBJECT_0:
                 try:
                     if not self._is_app_running():
-                        self._log("Client application is not running; launching")
+                        if self.process_handle is not None:
+                            self._log(
+                                "Client process exited unexpectedly; "
+                                "preserving countdown before relaunch"
+                            )
+                            self._write_watchdog_restart_marker()
+                        else:
+                            self._log("Client application is not running; launching")
                         self._close_process_handle()
                         self._launch_app()
                     elif not self._is_app_healthy():
