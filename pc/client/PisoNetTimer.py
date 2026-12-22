@@ -1,4 +1,4 @@
-VERSION = "1.4.6"
+VERSION = "1.4.7"
 
 # ================= IMPORTS =================
 import socket, sys, threading, re, tkinter as tk, time, os, json, requests, subprocess, csv, io
@@ -46,11 +46,14 @@ TIMEZONE = pytz.timezone("Asia/Manila")
 RECOVERY_FILE = os.path.join(IMAGE_FOLDER, "recovery.json")
 
 def save_state():
+    """Persist remaining time atomically so a watchdog restart cannot corrupt it."""
     try:
-        with open(RECOVERY_FILE, "w") as f:
-            json.dump({"remaining": remaining_seconds}, f)
-    except:
-        pass
+        write_recovery_file(max(0, int(remaining_seconds)))
+    except Exception as e:
+        try:
+            write_log(f"Unable to save recovery state: {type(e).__name__}: {e}", "ERROR")
+        except Exception:
+            pass
 
 def write_recovery_file(seconds):
     """Atomically write the local recovery countdown cache."""
@@ -1366,6 +1369,26 @@ def refresh_shop_status():
         pass
     root.after(30000, refresh_shop_status)
 
+WATCHDOG_HEARTBEAT_DIR = LOG_DIR
+
+def write_watchdog_heartbeat(component):
+    """Atomically refresh this component's heartbeat for the Windows service."""
+    try:
+        os.makedirs(WATCHDOG_HEARTBEAT_DIR, exist_ok=True)
+        heartbeat_path = os.path.join(
+            WATCHDOG_HEARTBEAT_DIR, f"{component}.heartbeat"
+        )
+        temp_path = heartbeat_path + ".tmp"
+        with open(temp_path, "w", encoding="ascii") as heartbeat:
+            heartbeat.write(str(time.time()))
+            heartbeat.flush()
+            os.fsync(heartbeat.fileno())
+        os.replace(temp_path, heartbeat_path)
+    except Exception:
+        # The service treats a missing/stale heartbeat as an unhealthy client.
+        pass
+
+
 def countdown():
     global remaining_seconds
     while True:
@@ -1374,6 +1397,9 @@ def countdown():
             if remaining_seconds > 0:
                 remaining_seconds -= 1
                 save_state()
+
+        # Updated only after the countdown loop completes its work.
+        write_watchdog_heartbeat("countdown")
 
 
 # ================= LAN BROADCAST COMMANDS =================
@@ -1564,6 +1590,9 @@ root.withdraw()
 
 def update():
     global _last_overlay_reason
+
+    # Separate UI heartbeat: detects a frozen Tkinter/main UI loop.
+    write_watchdog_heartbeat("ui")
 
     status = _cached_shop_status
 
