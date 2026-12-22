@@ -14,7 +14,13 @@ SERVICE_NAME = "SufyanPisoNetTimer"
 DISPLAY_NAME = "Sufyan PisoNetTimer"
 APP_DIR = r"C:\sufyan"
 APP_EXE = os.path.join(APP_DIR, "SufyanPisoNetTimer.exe")
-POLL_MILLISECONDS = 3000
+POLL_MILLISECONDS = 2000
+HEARTBEAT_TIMEOUT_SECONDS = 10
+STARTUP_GRACE_SECONDS = 45
+HEARTBEAT_FILES = (
+    os.path.join(APP_DIR, "logs", "countdown.heartbeat"),
+    os.path.join(APP_DIR, "logs", "ui.heartbeat"),
+)
 
 
 class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
@@ -27,6 +33,7 @@ class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
         self.hWaitStop = win32event.CreateEvent(None, 0, 0, None)
         self.process_handle = None
         self.process_id = None
+        self.process_started_at = None
 
     def SvcStop(self):
         self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
@@ -44,6 +51,13 @@ class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
                         self._log("Client application is not running; launching")
                         self._close_process_handle()
                         self._launch_app()
+                    elif not self._is_app_healthy():
+                        self._log(
+                            "Client heartbeat is missing or stale; "
+                            "terminating and restarting the hung application"
+                        )
+                        self._stop_app()
+                        self._launch_app()
                 except Exception as exc:
                     self._log(f"Supervisor cycle error: {type(exc).__name__}: {exc}")
                     self._close_process_handle()
@@ -59,6 +73,34 @@ class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
         except Exception as exc:
             self._log(f"Unable to query client process: {type(exc).__name__}: {exc}")
             return False
+
+    def _is_app_healthy(self):
+        """Check both the countdown worker and Tkinter UI heartbeat."""
+        if not self._is_app_running():
+            return False
+
+        # Allow startup work (including the online recovery request) to finish.
+        if self.process_started_at is None:
+            return False
+        if time.time() - self.process_started_at < STARTUP_GRACE_SECONDS:
+            return True
+
+        now = time.time()
+        for heartbeat_path in HEARTBEAT_FILES:
+            try:
+                age = now - os.path.getmtime(heartbeat_path)
+            except OSError:
+                self._log(f"Heartbeat file missing: {heartbeat_path}")
+                return False
+
+            if age > HEARTBEAT_TIMEOUT_SECONDS:
+                self._log(
+                    f"Stale heartbeat: {os.path.basename(heartbeat_path)} "
+                    f"age={age:.1f}s"
+                )
+                return False
+
+        return True
 
     def _get_interactive_session(self):
         session_id = win32ts.WTSGetActiveConsoleSessionId()
@@ -84,6 +126,18 @@ class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
             self._log(f"Client application EXE not found: {APP_EXE}")
             return
 
+        # Remove old heartbeat files so a previous run cannot look healthy.
+        for heartbeat_path in HEARTBEAT_FILES:
+            try:
+                os.remove(heartbeat_path)
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                self._log(
+                    f"Could not clear heartbeat {heartbeat_path}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+
         token = None
         env = None
         try:
@@ -102,6 +156,7 @@ class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
             )
             self.process_handle = info[0]
             self.process_id = info[2]
+            self.process_started_at = time.time()
             self._log(f"Client application launched; PID={self.process_id}")
         except Exception as exc:
             self._log(f"Client launch failed: {type(exc).__name__}: {exc}")
@@ -125,12 +180,14 @@ class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
                 pass
         self.process_handle = None
         self.process_id = None
+        self.process_started_at = None
 
     def _stop_app(self):
         if self.process_handle is not None:
             try:
                 if self._is_app_running():
-                    win32process.TerminateProcess(self.process_handle, 0)
+                    win32process.TerminateProcess(self.process_handle, 1)
+                    win32event.WaitForSingleObject(self.process_handle, 5000)
             except Exception as exc:
                 self._log(f"Could not stop client process: {type(exc).__name__}: {exc}")
             self._close_process_handle()
