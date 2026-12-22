@@ -71,10 +71,41 @@ def write_recovery_file(seconds):
 
 
 def load_online_recovery():
-    """Start from zero, then load this PC's read-only recovery value from Google Sheets."""
+    """Load watchdog-saved time after an automatic hang recovery; otherwise use online recovery."""
     global remaining_seconds
 
-    # Never restore an old local value when the online lookup fails.
+    # A watchdog restart is not a new customer session. Restore the last atomically
+    # saved local countdown instead of resetting it or reusing the online sheet value.
+    restart_marker = os.path.join(IMAGE_FOLDER, "watchdog_restart.flag")
+    if os.path.isfile(restart_marker):
+        try:
+            with open(RECOVERY_FILE, "r", encoding="utf-8") as recovery_file:
+                saved = json.load(recovery_file)
+            value = saved.get("remaining", 0)
+            if isinstance(value, bool):
+                raise ValueError("Invalid saved remaining time")
+            number = float(value)
+            if not number.is_integer() or number < 0:
+                raise ValueError(f"Invalid saved remaining time: {value!r}")
+            with lock:
+                remaining_seconds = int(number)
+            write_log(
+                f"Watchdog recovery restored local countdown: {remaining_seconds}s"
+            )
+            return
+        except Exception as e:
+            write_log(
+                f"Watchdog recovery cache invalid; falling back to online recovery: "
+                f"{type(e).__name__}: {e}",
+                "WARN"
+            )
+        finally:
+            try:
+                os.remove(restart_marker)
+            except OSError:
+                pass
+
+    # For a normal startup, never restore an old local value when online lookup fails.
     remaining_seconds = 0
 
     try:
