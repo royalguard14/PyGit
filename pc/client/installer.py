@@ -82,12 +82,27 @@ def install_service():
 
 def stop_existing_service_for_upgrade():
     """Stop the old service before replacing its executable files."""
+    initial = run_sc(["query", SERVICE_NAME], check=False)
+    if initial.returncode != 0:
+        # Fresh installation: the service is not registered yet.
+        return
+
+    if "RUNNING" in initial.stdout.upper():
+        # Preserve the current countdown when this is an in-place upgrade.
+        os.makedirs(INSTALL_DIR, exist_ok=True)
+        marker = os.path.join(INSTALL_DIR, "watchdog_restart.flag")
+        temp_marker = marker + ".tmp"
+        with open(temp_marker, "w", encoding="ascii") as marker_file:
+            marker_file.write(str(time.time()))
+            marker_file.flush()
+            os.fsync(marker_file.fileno())
+        os.replace(temp_marker, marker)
+
     run_sc(["stop", SERVICE_NAME], check=False)
 
     for _ in range(20):
         query = run_sc(["query", SERVICE_NAME], check=False)
         if query.returncode != 0:
-            # Fresh installation: the service is not registered yet.
             return
         if "STOPPED" in query.stdout.upper():
             return
