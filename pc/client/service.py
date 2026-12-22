@@ -56,6 +56,7 @@ class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
                             "Client heartbeat is missing or stale; "
                             "terminating and restarting the hung application"
                         )
+                        self._write_watchdog_restart_marker()
                         self._stop_app()
                         self._launch_app()
                 except Exception as exc:
@@ -101,6 +102,24 @@ class SufyanPisoNetTimerService(win32serviceutil.ServiceFramework):
                 return False
 
         return True
+
+    def _write_watchdog_restart_marker(self):
+        """Tell the next client process to restore its last saved countdown."""
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            marker = os.path.join(APP_DIR, "watchdog_restart.flag")
+            temp_marker = marker + ".tmp"
+            with open(temp_marker, "w", encoding="ascii") as marker_file:
+                marker_file.write(str(time.time()))
+                marker_file.flush()
+                os.fsync(marker_file.fileno())
+            os.replace(temp_marker, marker)
+            self._log("Watchdog recovery marker written")
+        except Exception as exc:
+            self._log(
+                f"Could not write watchdog recovery marker: "
+                f"{type(exc).__name__}: {exc}"
+            )
 
     def _get_interactive_session(self):
         session_id = win32ts.WTSGetActiveConsoleSessionId()
