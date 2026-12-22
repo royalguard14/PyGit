@@ -80,8 +80,29 @@ def install_service():
     subprocess.run([service_exe, "start"], check=True, capture_output=True, text=True)
 
 
+def stop_existing_service_for_upgrade():
+    """Stop the old service before replacing its executable files."""
+    run_sc(["stop", SERVICE_NAME], check=False)
+
+    for _ in range(20):
+        query = run_sc(["query", SERVICE_NAME], check=False)
+        if query.returncode != 0:
+            # Fresh installation: the service is not registered yet.
+            return
+        if "STOPPED" in query.stdout.upper():
+            return
+        time.sleep(1)
+
+    raise RuntimeError(
+        "The existing PisoNet Windows service did not stop. "
+        "Installation was cancelled to avoid replacing files while they are in use."
+    )
+
+
 def install():
     os.makedirs(INSTALL_DIR, exist_ok=True)
+    stop_existing_service_for_upgrade()
+
     for name in (APP_EXE, SERVICE_EXE, UNINSTALLER_EXE, DETAIL_JSON, WALLPAPER):
         copy_file(name)
 
