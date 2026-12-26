@@ -44,8 +44,8 @@ TIMEZONE = pytz.timezone("Asia/Manila")
 
 # ================= ONLINE TIME AUTHORITY =================
 # Google Sheets time logs are the only authority for remaining time.
-ONLINE_TIME_REFRESH_SECONDS = 5
-ONLINE_TIME_OFFLINE_GRACE_SECONDS = 15
+ONLINE_TIME_REFRESH_SECONDS = 15
+ONLINE_TIME_OFFLINE_GRACE_SECONDS = 30
 online_time_last_success = None
 online_time_fetch_lock = threading.Lock()
 
