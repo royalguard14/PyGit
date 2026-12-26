@@ -1,0 +1,11 @@
+# Runtime dependencies for the PisoNet client and Windows service.
+# Install these on the BUILD PC only; client PCs receive bundled EXE files.
+requests>=2.32.0
+Pillow>=10.0.0
+keyboard>=0.13.5
+comtypes>=1.4.0
+pycaw>=20240210
+pytz>=2024.1
+ntplib>=0.4.0
+pywin32>=306
+pyinstaller>=6.10
