@@ -1,4 +1,4 @@
-VERSION = "1.4.7"
+VERSION = "1.5.0"
 
 # ================= IMPORTS =================
 import socket, sys, threading, re, tkinter as tk, time, os, json, requests, subprocess, csv, io
@@ -42,131 +42,143 @@ TIMEZONE = pytz.timezone("Asia/Manila")
 
 # Shop hours are loaded from sufyan/detail.json below.
 
-# ================= CRASH RECOVERY =================
-RECOVERY_FILE = os.path.join(IMAGE_FOLDER, "recovery.json")
+# ================= ONLINE TIME AUTHORITY =================
+# Google Sheets time logs are the only authority for remaining time.
+ONLINE_TIME_REFRESH_SECONDS = 5
+ONLINE_TIME_OFFLINE_GRACE_SECONDS = 15
+online_time_last_success = None
+online_time_fetch_lock = threading.Lock()
 
 def save_state():
-    """Persist remaining time atomically so a watchdog restart cannot corrupt it."""
-    try:
-        write_recovery_file(max(0, int(remaining_seconds)))
-    except Exception as e:
-        try:
-            write_log(f"Unable to save recovery state: {type(e).__name__}: {e}", "ERROR")
-        except Exception:
-            pass
-
-def write_recovery_file(seconds):
-    """Atomically write the local recovery countdown cache."""
-    recovery_dir = os.path.dirname(RECOVERY_FILE)
-    if recovery_dir:
-        os.makedirs(recovery_dir, exist_ok=True)
-
-    temp_file = RECOVERY_FILE + ".tmp"
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump({"remaining": int(seconds)}, f)
-        f.flush()
-        os.fsync(f.fileno())
-
-    os.replace(temp_file, RECOVERY_FILE)
+    """Compatibility shim: remaining time is no longer persisted locally."""
+    return
 
 
-def load_online_recovery():
-    """Load watchdog-saved time after an automatic hang recovery; otherwise use online recovery."""
-    global remaining_seconds
+def refresh_online_time():
+    """Fetch today's client logs and recompute remaining time using Manila time."""
+    global remaining_seconds, online_time_last_success
 
-    # A watchdog restart is not a new customer session. Restore the last atomically
-    # saved local countdown instead of resetting it or reusing the online sheet value.
-    restart_marker = os.path.join(IMAGE_FOLDER, "watchdog_restart.flag")
-    if os.path.isfile(restart_marker):
-        try:
-            with open(RECOVERY_FILE, "r", encoding="utf-8") as recovery_file:
-                saved = json.load(recovery_file)
-            value = saved.get("remaining", 0)
-            if isinstance(value, bool):
-                raise ValueError("Invalid saved remaining time")
-            number = float(value)
-            if not number.is_integer() or number < 0:
-                raise ValueError(f"Invalid saved remaining time: {value!r}")
-            with lock:
-                remaining_seconds = int(number)
-            write_log(
-                f"Watchdog recovery restored local countdown: {remaining_seconds}s"
-            )
-            return
-        except Exception as e:
-            write_log(
-                f"Watchdog recovery cache invalid; falling back to online recovery: "
-                f"{type(e).__name__}: {e}",
-                "WARN"
-            )
-        finally:
-            try:
-                os.remove(restart_marker)
-            except OSError:
-                pass
-
-    # For a normal startup, never restore an old local value when online lookup fails.
-    remaining_seconds = 0
+    if not online_time_fetch_lock.acquire(blocking=False):
+        return False
 
     try:
-        write_recovery_file(0)
-    except Exception as e:
-        write_log(
-            f"Unable to reset local recovery file: {type(e).__name__}: {e}",
-            "ERROR"
-        )
-        return
+        pc_name = str(PC_NAME).strip().upper()
+        if not re.fullmatch(r"PC(?:[1-9]|10)", pc_name):
+            raise ValueError(f"Invalid PC name: {PC_NAME!r}")
 
-    pc_name = str(PC_NAME).strip().upper()
-    if not re.fullmatch(r"PC(?:[1-9]|10)", pc_name):
-        write_log(f"Invalid PcName for online recovery: {PC_NAME!r}", "ERROR")
-        return
-
-    try:
         response = requests.get(
             GOOGLE_SCRIPT_URL,
-            params={"action": "recovery", "pc": pc_name},
-            timeout=(5, 10)
+            params={
+                "action": "timeLogs",
+                "pc": pc_name,
+                "_": int(time.time() * 1000)
+            },
+            timeout=(5, 10),
+            headers={"Cache-Control": "no-cache", "Pragma": "no-cache"}
         )
         response.raise_for_status()
         result = response.json()
 
         if result.get("status") != "OK":
-            raise ValueError(result.get("message", "Google Apps Script returned an error"))
-
+            raise ValueError(result.get("message", "Online time-log lookup failed"))
         if str(result.get("pc", "")).strip().upper() != pc_name:
-            raise ValueError("Google Apps Script returned a different PC name")
+            raise ValueError("Time-log endpoint returned a different PC")
+        if result.get("timezone") != "Asia/Manila":
+            raise ValueError("Time-log endpoint did not confirm Asia/Manila timezone")
 
-        recovery_value = result.get("recovery", 0)
-        if isinstance(recovery_value, bool):
-            raise ValueError("Invalid recovery value")
+        server_now_ms = result.get("server_now_ms")
+        if isinstance(server_now_ms, bool):
+            raise ValueError("Invalid server_now_ms")
+        server_now_ms = float(server_now_ms)
+        if not server_now_ms.is_integer() or server_now_ms <= 0:
+            raise ValueError("Invalid server time from Google Sheets")
 
-        recovery_number = float(recovery_value)
-        if not recovery_number.is_integer() or recovery_number < 0:
-            raise ValueError(f"Invalid recovery seconds: {recovery_value!r}")
+        logs = result.get("logs")
+        if not isinstance(logs, list):
+            raise ValueError("Invalid logs response: logs must be a list")
 
-        recovery_seconds = int(recovery_number)
+        server_now_ms = int(server_now_ms)
+        today_manila = datetime.fromtimestamp(
+            server_now_ms / 1000.0, TIMEZONE
+        ).strftime("%Y-%m-%d")
 
-        # Persist successfully before making the time active in memory.
-        write_recovery_file(recovery_seconds)
+        parsed_logs = []
+        for item in logs:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid time-log row")
+            if str(item.get("source", "client")).strip().lower() != "client":
+                continue
+
+            timestamp_ms = item.get("timestamp_ms")
+            minutes_value = item.get("minutes")
+            if isinstance(timestamp_ms, bool) or isinstance(minutes_value, bool):
+                raise ValueError("Boolean values are not valid time-log data")
+
+            timestamp_ms = float(timestamp_ms)
+            minutes_value = float(minutes_value)
+            if (not timestamp_ms.is_integer() or timestamp_ms <= 0
+                    or not (float("-inf") < minutes_value < float("inf"))):
+                raise ValueError("Invalid timestamp or minutes in time log")
+
+            timestamp_ms = int(timestamp_ms)
+            log_day = datetime.fromtimestamp(
+                timestamp_ms / 1000.0, TIMEZONE
+            ).strftime("%Y-%m-%d")
+            if log_day == today_manila:
+                parsed_logs.append((timestamp_ms, minutes_value))
+
+        parsed_logs.sort(key=lambda entry: entry[0])
+
+        # Match the supplied Sheets formula:
+        # next_end = MAX(log_timestamp, previous_end) + minutes.
+        end_time_ms = 0.0
+        for timestamp_ms, minutes_value in parsed_logs:
+            end_time_ms = max(float(timestamp_ms), end_time_ms) + (
+                minutes_value * 60_000.0
+            )
+
+        remaining = max(
+            0,
+            int((end_time_ms - server_now_ms + 999.0) // 1000.0)
+        )
+
         with lock:
-            remaining_seconds = recovery_seconds
+            remaining_seconds = remaining
+        online_time_last_success = time.monotonic()
 
         write_log(
-            f"Online recovery loaded: pc={pc_name}; remaining={recovery_seconds}s"
+            f"Online time recalculated: pc={pc_name}; "
+            f"logs={len(parsed_logs)}; remaining={remaining}s; "
+            f"day={today_manila} Asia/Manila"
         )
+        return True
 
     except Exception as e:
-        # Keep both memory and local cache at zero on lookup/validation failure.
-        remaining_seconds = 0
-        try:
-            write_recovery_file(0)
-        except Exception:
-            pass
+        age = (
+            time.monotonic() - online_time_last_success
+            if online_time_last_success is not None else None
+        )
+        if age is None or age > ONLINE_TIME_OFFLINE_GRACE_SECONDS:
+            with lock:
+                remaining_seconds = 0
+
         write_log(
-            f"Online recovery failed; starting at 0: {type(e).__name__}: {e}",
+            f"Online time refresh failed: {type(e).__name__}: {e}; "
+            f"last_success_age={age if age is not None else 'never'}",
             "WARN"
         )
+        return False
+
+    finally:
+        online_time_fetch_lock.release()
+
+
+def online_time_monitor():
+    """Keep the countdown synchronized with the online Sheet1 time logs."""
+    while True:
+        time.sleep(ONLINE_TIME_REFRESH_SECONDS)
+        refresh_online_time()
+
 
 # ================= DYNAMIC BAN SOFTWARE =================
 BAN_SOFTWARE_REFRESH_SECONDS = 30
@@ -411,22 +423,6 @@ else:
 PISONET_NAME = data.get("pisonetName", "PisoNet")
 SHOP_TIME_OPEN = data.get("time_open", "00:00")
 SHOP_TIME_CLOSE = data.get("time_close", "24:00")
-
-# Recovery storage is configurable per PC through detail.json.
-RECOVERY_FILE = os.path.expandvars(
-    os.path.normpath(
-        data.get("RECOVERY_FILE", os.path.join(IMAGE_FOLDER, "recovery.json"))
-    )
-)
-try:
-    recovery_dir = os.path.dirname(RECOVERY_FILE)
-    if recovery_dir:
-        os.makedirs(recovery_dir, exist_ok=True)
-    if not os.path.exists(RECOVERY_FILE):
-        with open(RECOVERY_FILE, "w") as f:
-            json.dump({"remaining": 0}, f)
-except:
-    pass
 
 # ================= LOAD IMAGES =================
 if os.path.exists(IMAGE_FOLDER):
@@ -833,15 +829,10 @@ def coin_window_loop():
 
 
 def receive_coin_from_nodemcu(minutes):
-    global remaining_seconds
-
     if not coin_receiving:
         return
 
-    with lock:
-        remaining_seconds += minutes * 60
-        save_state()
-
+    # Remaining time is granted only after the online Sheet1 log is accepted.
     threading.Thread(
         target=log_to_google,
         args=(minutes,),
@@ -994,14 +985,17 @@ def write_log(message, level="INFO"):
 def log_to_google(minutes):
     ip = get_local_ip()
     try:
-        requests.post(
+        response = requests.post(
             GOOGLE_SCRIPT_URL,
-            json={"pc": PC_NAME, "minutes": minutes, "source": "Client", "ip":ip},
-            timeout=5
+            json={"pc": PC_NAME, "minutes": minutes, "source": "client", "ip": ip},
+            timeout=(5, 10)
         )
-        write_log(f"Google log sent: minutes={minutes}, ip={ip}")
+        response.raise_for_status()
+        write_log(f"Google time log accepted: minutes={minutes}, ip={ip}")
+        refresh_online_time()
     except Exception as e:
-        write_log(f"Google log failed: {type(e).__name__}: {e}", "WARN")
+        write_log(f"Google time log failed: {type(e).__name__}: {e}", "WARN")
+        refresh_online_time()
 
 # ================= OVERLAY =================
 def show_overlay():
@@ -1427,7 +1421,6 @@ def countdown():
         with lock:
             if remaining_seconds > 0:
                 remaining_seconds -= 1
-                save_state()
 
         # Updated only after the countdown loop completes its work.
         write_watchdog_heartbeat("countdown")
@@ -1448,17 +1441,11 @@ def apply_broadcast_command(command):
         if status == "TAMPERED":
             return
 
-        with lock:
-            if sign == "+":
-                remaining_seconds += minutes * 60
-            else:
-                remaining_seconds = max(0, remaining_seconds - minutes * 60)
-            save_state()
-
-        write_log(f"Broadcast command: {command}; remaining={remaining_seconds}s")
+        signed_minutes = minutes if sign == "+" else -minutes
+        write_log(f"Broadcast time command queued: {command}; signed_minutes={signed_minutes}")
         threading.Thread(
             target=log_to_google,
-            args=(minutes,),
+            args=(signed_minutes,),
             daemon=True
         ).start()
         return
@@ -1544,16 +1531,13 @@ def handle_client(conn, addr):
                 conn.sendall(b"SHOP CLOSED")
                 return
 
-            with lock:
-                if sign == "+":
-                    remaining_seconds += minutes * 60
-                else:
-                    remaining_seconds = max(0, remaining_seconds - minutes * 60)
-
-                save_state()
-
-            write_log(f"Direct command: {data}; remaining={remaining_seconds}s")
-            threading.Thread(target=log_to_google, args=(minutes,), daemon=True).start()
+            signed_minutes = minutes if sign == "+" else -minutes
+            write_log(f"Direct time command queued: {data}; signed_minutes={signed_minutes}")
+            threading.Thread(
+                target=log_to_google,
+                args=(signed_minutes,),
+                daemon=True
+            ).start()
 
             conn.sendall(b"OK")
             return
@@ -1605,12 +1589,13 @@ def server():
             break
 
 # ================= RECOVERY LOAD =================
-load_online_recovery()
+refresh_online_time()
 
 # ================= START =================
 threading.Thread(target=server, daemon=True).start()
 threading.Thread(target=broadcast_server, daemon=True).start()
 threading.Thread(target=countdown, daemon=True).start()
+threading.Thread(target=online_time_monitor, daemon=True).start()
 threading.Thread(target=ban_software_monitor, daemon=True).start()
 threading.Thread(target=coin_window_loop, daemon=True).start()
 write_log(f"PisoNetTimer started; version={VERSION}; TCP={HOST}:{PORT}; UDP={HOST}:{DISCOVERY_PORT}")
